@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { attachAtmo } from './atmosphere.js';
 
 // Loads the pre-built Yosemite dataset (see tools/fetch-terrain.mjs) and
 // builds chunked terrain meshes in a local metric frame:
@@ -106,6 +107,7 @@ export class Terrain {
     geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
     geo.setIndex(new THREE.BufferAttribute(index, 1));
     geo.computeBoundingSphere();
+    geo.computeVertexNormals(); // for slope relighting + snow settling (v2)
 
     // Satellite imagery already has real sun shading baked in, so the terrain
     // is rendered unlit; dynamic lights would double-shade it. Lighting presets
@@ -117,22 +119,56 @@ export class Terrain {
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.detailMap = { value: detail };
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vDetailPos;\nvarying float vDetailDist;')
+        .replace('#include <common>', '#include <common>\nvarying vec3 vDetailPos;\nvarying float vDetailDist;\nvarying vec3 vTerrNormal;')
         .replace(
           '#include <fog_vertex>',
-          '#include <fog_vertex>\nvDetailPos = (modelMatrix * vec4(transformed, 1.0)).xyz;\nvDetailDist = -mvPosition.z;'
+          '#include <fog_vertex>\nvDetailPos = (modelMatrix * vec4(transformed, 1.0)).xyz;\nvDetailDist = -mvPosition.z;\nvTerrNormal = normal;'
         );
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nuniform sampler2D detailMap;\nvarying vec3 vDetailPos;\nvarying float vDetailDist;')
+        .replace('#include <common>', `#include <common>
+          uniform sampler2D detailMap;
+          uniform float uAtmoRelight; uniform float uAtmoSnow; uniform float uAtmoWet;
+          varying vec3 vDetailPos; varying float vDetailDist; varying vec3 vTerrNormal;`)
         .replace(
           '#include <map_fragment>',
           `#include <map_fragment>
           float dNear = texture2D(detailMap, vDetailPos.xz / 4.5).r;
           float dMid  = texture2D(detailMap, vDetailPos.xz / 31.0).r;
           float dFade = smoothstep(2200.0, 200.0, vDetailDist);
-          diffuseColor.rgb *= mix(1.0, dNear * dMid * 4.0, dFade * 0.6);`
+          diffuseColor.rgb *= mix(1.0, dNear * dMid * 4.0, dFade * 0.6);
+
+          // v2 grade: tame the imagery's olive-green cast, gentle warmth + contrast
+          vec3 g2 = diffuseColor.rgb;
+          float gLuma = dot(g2, vec3(0.2126, 0.7152, 0.0722));
+          float gGreen = clamp((g2.g - max(g2.r, g2.b)) * 2.8, 0.0, 1.0);
+          g2 = mix(g2, vec3(gLuma), 0.14 + 0.30 * gGreen);
+          g2 *= vec3(1.05, 1.0, 0.96);
+          g2 = (g2 - 0.46) * 1.05 + 0.475; // gentle contrast, shadows kept readable
+
+          // slope relighting from DEM normals: imagery shading is baked at one
+          // sun position, so this stays subtle — strongest at dawn/golden hour
+          vec3 tN = normalize(vTerrNormal);
+          float tNdL = clamp(dot(tN, uAtmoSunDir), 0.0, 1.0);
+          g2 *= mix(1.0, 0.60 + 0.65 * tNdL, uAtmoRelight);
+          g2 += uAtmoGlowColor * (tNdL * tNdL * uAtmoRelight * 0.07);
+
+          // weather: snow settles on flatter ground (more with elevation),
+          // rain soaks everything darker
+          if (uAtmoSnow > 0.001) {
+            float sFlat = smoothstep(0.55, 0.85, tN.y);
+            float sNoise = texture2D(detailMap, vDetailPos.xz / 57.0).r;
+            float sAmt = uAtmoSnow * sFlat * (0.5 + 0.5 * smoothstep(1250.0, 2000.0, vDetailPos.y))
+                       * smoothstep(0.25, 0.6, sNoise * 0.6 + sFlat * 0.4);
+            // tree canopy holds snow even on steep ground — frost the green pixels
+            sAmt = max(sAmt, uAtmoSnow * gGreen * 0.6);
+            vec3 sCol = vec3(0.84, 0.87, 0.93) * (0.78 + 0.22 * tNdL);
+            g2 = mix(g2, sCol, clamp(sAmt, 0.0, 0.95));
+          }
+          g2 *= 1.0 - uAtmoWet * 0.28;
+          diffuseColor.rgb = max(g2, 0.0);`
         );
     };
+    attachAtmo(mat);
     this.materials.push(mat);
     return new THREE.Mesh(geo, mat);
   }

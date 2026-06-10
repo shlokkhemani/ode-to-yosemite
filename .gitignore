@@ -3,3 +3,4 @@ dist/
 .cache/
 .vercel
 .DS_Store
+*.mp4

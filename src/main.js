@@ -1,11 +1,17 @@
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
+import { installAtmosphere } from './atmosphere.js';
 import { Terrain } from './terrain.js';
 import { ExploreControls } from './controls.js';
 import { Forest } from './trees.js';
 import { Waterfalls } from './waterfalls.js';
 import { Lighting } from './lighting.js';
+import { Weather } from './weather.js';
+import { Wildlife } from './wildlife.js';
+import { Village } from './village.js';
 import { Ambience } from './audio.js';
+
+installAtmosphere(); // patch the fog chunks before any material compiles
 
 const overlay = document.getElementById('overlay');
 const status = document.getElementById('status');
@@ -36,6 +42,7 @@ const ambience = new Ambience();
 
 let controls = null;
 let lighting = null;
+let weather = null;
 let ready = false;
 let usedFallback = false; // pointer lock unavailable -> click-and-drag look
 let lockEverWorked = false;
@@ -53,8 +60,8 @@ function updateHint() {
   const look = usedFallback ? 'drag to look' : 'mouse to look';
   hint.textContent =
     controls.mode === 'fly'
-      ? `${look} · WASD move · Space/C up/down · Shift boost · scroll speed · F walk · L light · Esc menu`
-      : `${look} · WASD walk · Shift run · F fly · L light · Esc menu`;
+      ? `${look} · WASD move · Space/C up/down · Shift boost · scroll speed · F walk · L light · R weather · Esc menu`
+      : `${look} · WASD walk · Shift run · F fly · L light · R weather · Esc menu`;
 }
 
 function setPlaying(playing) {
@@ -117,6 +124,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyL') showToast(lighting.cycle());
   const n = e.code.match(/^Digit([1-5])$/);
   if (n) showToast(lighting.set(Number(n[1]) - 1));
+  if (e.code === 'KeyR' && weather) showToast(weather.cycle());
   if (e.code === 'KeyM') showToast(ambience.toggleMute() ? 'Sound off' : 'Sound on');
 });
 
@@ -145,7 +153,12 @@ await new Promise((r) => setTimeout(r)); // let the status paint
 
 const falls = new Waterfalls(scene, terrain);
 const forest = new Forest(scene, terrain);
+weather = new Weather(scene);
+const wildlife = new Wildlife(scene, terrain);
+const village = new Village(scene, terrain);
 lighting = new Lighting({ renderer, scene, sky, terrain, forest, falls });
+lighting.weather = weather;
+lighting.village = village;
 
 controls = new ExploreControls(camera, renderer.domElement, terrain);
 controls.onModeChange = (mode) => {
@@ -169,17 +182,22 @@ status.textContent = 'Real elevation data & satellite imagery — true to scale'
 startBtn.textContent = 'Click to explore';
 startBtn.classList.remove('disabled');
 
-window.__app = { camera, controls, terrain, forest, falls, lighting }; // debug/testing hook
+window.__app = { camera, controls, terrain, forest, falls, lighting, weather, wildlife, village, renderer, tick }; // debug/testing hook
 
 const clock = new THREE.Clock();
 let hudTimer = 0;
-renderer.setAnimationLoop(() => {
-  const dt = Math.min(clock.getDelta(), 0.1);
+// One simulation+render step. Exposed on __app so the film rig
+// (tools/film.mjs) can drive the world with a fixed timestep.
+function tick(dt) {
   const prev = hudTimer <= 0 ? camera.position.clone() : null;
   controls.update(dt);
+  weather.update(dt, camera);
   lighting.update(dt);
   falls.update(dt);
   forest.update(camera, dt);
+  const storm = weather.mod.rain > 0.4 || weather.mod.snowFall > 0.4;
+  wildlife.update(dt, camera, lighting.night, storm);
+  village.update(dt, lighting.night, weather.mod.snow);
   renderer.render(scene, camera);
 
   hudTimer -= dt;
@@ -188,11 +206,24 @@ renderer.setAnimationLoop(() => {
     const alt = camera.position.y.toFixed(0);
     const aglNum = camera.position.y - terrain.heightAt(camera.position.x, camera.position.z);
     const agl = aglNum.toFixed(0);
+    const wx = weather.current === 'clear' ? '' : `  ·  ${weather.label}`;
     hud.textContent =
       controls.mode === 'fly'
-        ? `FLY  ${controls.flySpeed.toFixed(0)} m/s  alt ${alt} m (${agl} m above ground)  ·  ${lighting.label}`
-        : `WALK  elev ${alt} m  ·  ${lighting.label}`;
+        ? `FLY  ${controls.flySpeed.toFixed(0)} m/s  alt ${alt} m (${agl} m above ground)  ·  ${lighting.label}${wx}`
+        : `WALK  elev ${alt} m  ·  ${lighting.label}${wx}`;
     const speed = prev ? prev.distanceTo(camera.position) / Math.max(dt, 1e-4) : 0;
-    ambience.update(falls.nearest(camera.position), aglNum, speed);
+    ambience.update(falls.nearest(camera.position), aglNum, speed, {
+      night: lighting.night,
+      rain: weather.mod.rain,
+      snow: weather.mod.snow,
+      forest: terrain.forestAt(camera.position.x, camera.position.z),
+      windAud: weather.mod.windAud,
+    });
   }
+}
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (window.__filming) return; // film rig drives tick() itself
+  tick(dt);
 });

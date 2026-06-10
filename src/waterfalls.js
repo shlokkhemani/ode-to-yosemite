@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { ATMO, ATMO_FOG_PARS } from './atmosphere.js';
 
 // The valley's famous falls, each an animated water ribbon draped down the
 // real DEM cliff face: brink and base are true positions (verified against
@@ -103,11 +104,14 @@ export class Waterfalls {
         uTime: this.time,
         uTint: this.tint,
         uDrop: { value: drop },
+        ...ATMO.uniforms,
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
+        varying vec3 vWorld;
         void main() {
           vUv = uv;
+          vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }
       `,
@@ -115,7 +119,10 @@ export class Waterfalls {
         uniform float uTime;
         uniform vec3 uTint;
         uniform float uDrop;
+        uniform vec3 uAtmoFogColor;
         varying vec2 vUv;
+        varying vec3 vWorld;
+        ${ATMO_FOG_PARS}
 
         float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
         float noise(vec2 p) {
@@ -143,7 +150,8 @@ export class Waterfalls {
           float alpha = across * clamp(body + lip * 0.5 + splash * 0.5 * noise(p * 1.9), 0.0, 1.0);
 
           vec3 water = mix(vec3(0.78, 0.86, 0.93), vec3(1.04), streak * 0.65 + lip * 0.3 + splash * 0.35);
-          gl_FragColor = vec4(water * uTint, alpha * 0.96);
+          vec3 col = atmoApply(water * uTint, uAtmoFogColor, vWorld, cameraPosition);
+          gl_FragColor = vec4(col, alpha * 0.96);
         }
       `,
     });
@@ -160,6 +168,7 @@ export class Waterfalls {
         depthWrite: false,
         opacity: 0.55,
         color: 0xf2f7fa,
+        fog: false, // sprite shaders lack the hook the patched fog needs; tinted per preset instead
       })
     );
     mist.material.toneMapped = false;

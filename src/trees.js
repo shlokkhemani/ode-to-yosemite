@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { attachAtmo } from './atmosphere.js';
 
 // Generative forest, placed from the imagery-derived forest-density mask so
 // trees stand exactly where the real forest is (meadows stay open, talus and
@@ -72,10 +73,10 @@ export class Forest {
       alphaToCoverage: true,
     });
     mat.toneMapped = false;
-    if (wind) {
-      const time = this.timeUniform;
-      mat.onBeforeCompile = (shader) => {
-        shader.uniforms.uTime = time;
+    const time = this.timeUniform;
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = time;
+      if (wind) {
         shader.vertexShader = shader.vertexShader
           .replace('#include <common>', '#include <common>\nuniform float uTime;')
           .replace(
@@ -87,8 +88,19 @@ export class Forest {
               transformed.x += windSway * 0.014 * transformed.y * transformed.y;
             #endif`
           );
-      };
-    }
+      }
+      // v2 weather: frost the canopy in snowfall, soak it darker in rain
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform float uAtmoSnow; uniform float uAtmoWet;')
+        .replace(
+          '#include <map_fragment>',
+          `#include <map_fragment>
+          float frostL = dot(diffuseColor.rgb, vec3(0.35, 0.5, 0.15));
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.8, 0.84, 0.9) * (0.45 + 1.4 * frostL), uAtmoSnow * 0.55);
+          diffuseColor.rgb *= 1.0 - uAtmoWet * 0.22;`
+        );
+    };
+    attachAtmo(mat);
     return mat;
   }
 

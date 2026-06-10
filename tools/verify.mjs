@@ -15,6 +15,13 @@ const results = [];
 const check = (name, ok, detail = '') =>
   results.push(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  (${detail})` : ''}`);
 
+// New headless Chrome only issues BeginFrames on demand, so the animation
+// loop barely ticks on its own; throwaway screenshots pump frames through it.
+const pump = async (ms) => {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) await page.screenshot({ caret: 'initial' });
+};
+
 const state = () =>
   page.evaluate(() => {
     const { camera, controls } = window.__app;
@@ -32,6 +39,15 @@ const state = () =>
 await page.goto(url, { waitUntil: 'networkidle' });
 await page.waitForSelector('#loading.hidden, #start:not(.disabled)', { state: 'attached', timeout: 60000 });
 await page.waitForTimeout(500);
+
+// Lighten the raster load so software rendering ticks fast enough for the
+// interaction tests (restored before the screenshot section).
+await page.evaluate(() => {
+  const { forest, village, weather } = window.__app;
+  forest.group.visible = false;
+  village.group.visible = false;
+  weather.clouds.visible = false; // per-pixel FBM is heavy under SwiftShader
+});
 
 // 1. Click to start (headless usually has no pointer lock -> drag fallback engages)
 await page.mouse.click(400, 225);
@@ -51,7 +67,7 @@ check('drag to look', Math.abs(s.yaw - yaw0) > 0.05, `yaw ${yaw0.toFixed(2)} -> 
 // 3. W moves forward
 let before = s.pos;
 await page.keyboard.down('KeyW');
-await page.waitForTimeout(2000);
+await pump(3000);
 await page.keyboard.up('KeyW');
 s = await state();
 const dist = Math.hypot(s.pos[0] - before[0], s.pos[1] - before[1], s.pos[2] - before[2]);
@@ -60,7 +76,7 @@ check('W moves camera', dist > 20, `${dist.toFixed(0)} m`);
 // 4. Space gains altitude
 before = s.pos;
 await page.keyboard.down('Space');
-await page.waitForTimeout(1200);
+await pump(1800);
 await page.keyboard.up('Space');
 s = await state();
 check('Space flies up', s.pos[1] - before[1] > 10, `+${(s.pos[1] - before[1]).toFixed(0)} m`);
@@ -74,15 +90,17 @@ await page.evaluate(() =>
 s = await state();
 check('scroll changes speed', s.flySpeed !== speed0, `${speed0.toFixed(0)} -> ${s.flySpeed.toFixed(0)} m/s`);
 
-// 6. F toggles walk mode and drops to eye height (poll: headless runs at ~1 fps,
-// so the height smoothing needs wall-clock time to converge)
+// 6. F toggles walk mode and drops to eye height
 await page.keyboard.press('KeyF');
-await page
-  .waitForFunction(() => {
+// pump frames until the exponential height smoothing settles at eye height
+for (let i = 0; i < 20; i++) {
+  await page.screenshot({ caret: 'initial' });
+  const agl = await page.evaluate(() => {
     const { camera, terrain } = window.__app;
-    return Math.abs(camera.position.y - terrain.heightAt(camera.position.x, camera.position.z) - 1.7) < 0.5;
-  }, { timeout: 30000 })
-  .catch(() => {});
+    return camera.position.y - terrain.heightAt(camera.position.x, camera.position.z);
+  });
+  if (Math.abs(agl - 1.7) < 0.4) break;
+}
 s = await state();
 const agl = await page.evaluate(() => {
   const { camera, terrain } = window.__app;
@@ -93,7 +111,7 @@ check('F switches to walk at eye height', s.mode === 'walk' && Math.abs(agl - 1.
 // 7. Walking moves along the ground
 before = s.pos;
 await page.keyboard.down('ArrowUp'); // arrow keys as WASD alternates
-await page.waitForTimeout(3000);
+await pump(4000);
 await page.keyboard.up('ArrowUp');
 s = await state();
 const walked = Math.hypot(s.pos[0] - before[0], s.pos[2] - before[2]);
@@ -111,7 +129,13 @@ s = await state();
 check('click resumes', s.playing && s.mode === 'fly');
 
 // --- screenshots of known viewpoints ---
-await page.evaluate(() => document.getElementById('overlay').classList.add('hidden'));
+await page.evaluate(() => {
+  document.getElementById('overlay').classList.add('hidden');
+  const { forest, village, weather } = window.__app;
+  forest.group.visible = true;
+  village.group.visible = true;
+  weather.clouds.visible = true;
+});
 // [lon, lat, height above ground, look-at lon, lat, look-at elevation]
 const views = {
   'tunnel-view': [-119.67738, 37.71562, 120, -119.5332, 37.746, 2693],
